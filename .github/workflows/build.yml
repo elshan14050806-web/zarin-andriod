@@ -1,0 +1,526 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install SDK
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager "platforms;android-34" "build-tools;34.0.0" "platform-tools"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Create project
+        run: |
+          set -e
+          B=app/src/main/java/com/zarintrader/app
+          mkdir -p $B/data/api $B/data/model $B/data/prefs $B/data/repo
+          mkdir -p $B/ui/theme $B/ui/nav $B/ui/dashboard $B/ui/market $B/ui/account $B/ui/settings
+          mkdir -p app/src/main/res/values
+
+          cat > settings.gradle.kts <<'E'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS); repositories { google(); mavenCentral() } }
+          rootProject.name = "zarin-android"
+          include(":app")
+          E
+
+          cat > build.gradle.kts <<'E'
+          plugins {
+            id("com.android.application") version "8.5.2" apply false
+            id("org.jetbrains.kotlin.android") version "2.0.20" apply false
+            id("org.jetbrains.kotlin.plugin.compose") version "2.0.20" apply false
+            id("org.jetbrains.kotlin.plugin.serialization") version "2.0.20" apply false
+          }
+          E
+
+          cat > gradle.properties <<'E'
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=true
+          kotlin.code.style=official
+          E
+
+          cat > app/build.gradle.kts <<'E'
+          plugins {
+            id("com.android.application")
+            id("org.jetbrains.kotlin.android")
+            id("org.jetbrains.kotlin.plugin.compose")
+            id("org.jetbrains.kotlin.plugin.serialization")
+          }
+          android {
+            namespace = "com.zarintrader.app"
+            compileSdk = 34
+            defaultConfig { applicationId = "com.zarintrader.app"; minSdk = 26; targetSdk = 34; versionCode = 1; versionName = "1.0" }
+            buildFeatures { compose = true }
+            compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+            kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+            val b = platform("androidx.compose:compose-bom:2024.09.02")
+            implementation(b)
+            implementation("androidx.activity:activity-compose:1.9.2")
+            implementation("androidx.compose.material3:material3")
+            implementation("androidx.compose.material:material-icons-extended")
+            implementation("androidx.navigation:navigation-compose:2.8.1")
+            implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.6")
+            implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.6")
+            implementation("com.squareup.retrofit2:retrofit:2.11.0")
+            implementation("com.jakewharton.retrofit:retrofit2-kotlinx-serialization-converter:1.0.0")
+            implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
+            implementation("com.squareup.okhttp3:logging-interceptor:4.12.0")
+            implementation("androidx.security:security-crypto:1.1.0-alpha06")
+          }
+          E
+
+          cat > app/src/main/AndroidManifest.xml <<'E'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET" />
+            <application android:name=".ZarinApp" android:allowBackup="false" android:label="ZarinTrader"
+              android:supportsRtl="true" android:usesCleartextTraffic="false" android:theme="@style/Theme.Zarin">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN" />
+                  <category android:name="android.intent.category.LAUNCHER" />
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          E
+
+          cat > app/src/main/res/values/themes.xml <<'E'
+          <resources><style name="Theme.Zarin" parent="android:Theme.Material.NoActionBar" /></resources>
+          E
+
+          cat > $B/data/model/Models.kt <<'E'
+          package com.zarintrader.app.data.model
+          import kotlinx.serialization.SerialName
+          import kotlinx.serialization.Serializable
+          import kotlinx.serialization.json.JsonObject
+          @Serializable data class TradingStatus(
+            @SerialName("app_name") val appName: String,
+            @SerialName("live_trading_enabled") val liveTradingEnabled: Boolean,
+            @SerialName("auto_trading_enabled") val autoTradingEnabled: Boolean,
+            @SerialName("emergency_stop") val emergencyStop: Boolean,
+            @SerialName("emergency_reason") val emergencyReason: String,
+            @SerialName("updated_at") val updatedAt: String,
+            @SerialName("real_orders_allowed") val realOrdersAllowed: Boolean)
+          @Serializable data class EmergencyStopResponse(val success: Boolean, val message: String, val status: TradingStatus)
+          @Serializable data class Balance(val currency: String, val available: Double, val locked: Double = 0.0)
+          typealias RawList = List<JsonObject>
+          E
+
+          cat > $B/data/prefs/SecurePrefs.kt <<'E'
+          package com.zarintrader.app.data.prefs
+          import android.content.Context
+          import androidx.security.crypto.EncryptedSharedPreferences
+          import androidx.security.crypto.MasterKey
+          class SecurePrefs(c: Context) {
+            private val mk = MasterKey.Builder(c).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build()
+            private val p = EncryptedSharedPreferences.create(c, "zarin_secure", mk,
+              EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+              EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM)
+            fun getBaseUrl() = p.getString("base_url", null) ?: ""
+            fun setBaseUrl(u: String) { p.edit().putString("base_url", if (u.endsWith("/")) u else "$u/").apply() }
+            fun getApiKey() = p.getString("api_key", null)
+            fun setApiKey(k: String) { p.edit().putString("api_key", k).apply() }
+          }
+          E
+
+          cat > $B/data/api/AuthInterceptor.kt <<'E'
+          package com.zarintrader.app.data.api
+          import com.zarintrader.app.data.prefs.SecurePrefs
+          import okhttp3.Interceptor
+          import okhttp3.Response
+          class AuthInterceptor(private val p: SecurePrefs) : Interceptor {
+            override fun intercept(c: Interceptor.Chain): Response {
+              val k = p.getApiKey()
+              val r = if (k.isNullOrBlank()) c.request() else c.request().newBuilder().addHeader("X-API-Key", k).build()
+              return c.proceed(r)
+            }
+          }
+          E
+
+          cat > $B/data/api/ApiService.kt <<'E'
+          package com.zarintrader.app.data.api
+          import com.zarintrader.app.data.model.*
+          import retrofit2.http.*
+          interface ApiService {
+            @GET("trading/status") suspend fun tradingStatus(): TradingStatus
+            @POST("trading/emergency-stop") suspend fun emergencyStop(): EmergencyStopResponse
+            @GET("market/symbols") suspend fun symbols(): RawList
+            @GET("account/balances") suspend fun balances(): List<Balance>
+          }
+          E
+
+          cat > $B/data/api/ApiClient.kt <<'E'
+          package com.zarintrader.app.data.api
+          import com.jakewharton.retrofit2.converter.kotlinx.serialization.asConverterFactory
+          import com.zarintrader.app.data.prefs.SecurePrefs
+          import kotlinx.serialization.json.Json
+          import okhttp3.MediaType.Companion.toMediaType
+          import okhttp3.OkHttpClient
+          import retrofit2.Retrofit
+          import java.util.concurrent.TimeUnit
+          class ApiClient(private val p: SecurePrefs) {
+            private val j = Json { ignoreUnknownKeys = true; explicitNulls = false }
+            @Volatile private var c: Pair<String, ApiService>? = null
+            fun service(): ApiService {
+              val base = p.getBaseUrl()
+              c?.let { if (it.first == base) return it.second }
+              val r = Retrofit.Builder().baseUrl(base)
+                .client(OkHttpClient.Builder().addInterceptor(AuthInterceptor(p))
+                  .connectTimeout(15, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS).build())
+                .addConverterFactory(j.asConverterFactory("application/json".toMediaType())).build()
+                .create(ApiService::class.java)
+              c = base to r; return r
+            }
+            fun invalidate() { c = null }
+          }
+          E
+
+          cat > $B/data/repo/TradingRepository.kt <<'E'
+          package com.zarintrader.app.data.repo
+          import com.zarintrader.app.data.api.ApiClient
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.withContext
+          import retrofit2.HttpException
+          import java.io.IOException
+          sealed class ApiResult<out T> {
+            data class Ok<T>(val value: T) : ApiResult<T>()
+            data class Err(val message: String, val code: Int? = null) : ApiResult<Nothing>()
+          }
+          class TradingRepository(private val api: ApiClient) {
+            private suspend fun <T> c(b: suspend () -> T): ApiResult<T> = withContext(Dispatchers.IO) {
+              try { ApiResult.Ok(b()) }
+              catch (e: HttpException) { ApiResult.Err(when (e.code()) {
+                401 -> "کلید API نامعتبر"; 502 -> "ArzPlus در دسترس نیست"
+                503 -> "احراز هویت روی سرور پیکربندی نشده"; else -> "خطای ${e.code()}" }, e.code()) }
+              catch (e: IOException) { ApiResult.Err("اتصال به سرور برقرار نشد") }
+              catch (e: Exception) { ApiResult.Err(e.message ?: "خطای ناشناخته") }
+            }
+            suspend fun tradingStatus() = c { api.service().tradingStatus() }
+            suspend fun emergencyStop() = c { api.service().emergencyStop() }
+            suspend fun symbols() = c { api.service().symbols() }
+            suspend fun balances() = c { api.service().balances() }
+          }
+          E
+
+          cat > $B/ZarinApp.kt <<'E'
+          package com.zarintrader.app
+          import android.app.Application
+          import com.zarintrader.app.data.api.ApiClient
+          import com.zarintrader.app.data.prefs.SecurePrefs
+          import com.zarintrader.app.data.repo.TradingRepository
+          class ZarinApp : Application() {
+            lateinit var prefs: SecurePrefs
+            lateinit var apiClient: ApiClient
+            lateinit var repo: TradingRepository
+            override fun onCreate() {
+              super.onCreate()
+              prefs = SecurePrefs(this); apiClient = ApiClient(prefs); repo = TradingRepository(apiClient)
+            }
+          }
+          E
+
+          cat > $B/MainActivity.kt <<'E'
+          package com.zarintrader.app
+          import android.os.Bundle
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.setContent
+          import androidx.activity.enableEdgeToEdge
+          import com.zarintrader.app.ui.nav.AppNav
+          import com.zarintrader.app.ui.theme.ZarinTheme
+          class MainActivity : ComponentActivity() {
+            override fun onCreate(s: Bundle?) {
+              super.onCreate(s); enableEdgeToEdge()
+              setContent { ZarinTheme { AppNav() } }
+            }
+          }
+          E
+
+          cat > $B/ui/theme/Theme.kt <<'E'
+          package com.zarintrader.app.ui.theme
+          import androidx.compose.foundation.isSystemInDarkTheme
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.Composable
+          import androidx.compose.ui.graphics.Color
+          @Composable fun ZarinTheme(dark: Boolean = isSystemInDarkTheme(), c: @Composable () -> Unit) {
+            val scheme = if (dark) darkColorScheme(primary = Color(0xFFD4AF37), onPrimary = Color.Black,
+              background = Color(0xFF121212), surface = Color(0xFF1E1E1E))
+            else lightColorScheme(primary = Color(0xFF8A6D1D))
+            MaterialTheme(colorScheme = scheme, content = c)
+          }
+          E
+
+          cat > $B/ui/nav/AppNav.kt <<'E'
+          package com.zarintrader.app.ui.nav
+          import androidx.compose.foundation.layout.padding
+          import androidx.compose.material.icons.Icons
+          import androidx.compose.material.icons.filled.*
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Modifier
+          import androidx.navigation.compose.*
+          import com.zarintrader.app.ui.account.AccountScreen
+          import com.zarintrader.app.ui.dashboard.DashboardScreen
+          import com.zarintrader.app.ui.market.MarketScreen
+          import com.zarintrader.app.ui.settings.SettingsScreen
+          @OptIn(ExperimentalMaterial3Api::class)
+          @Composable fun AppNav() {
+            val nav = rememberNavController()
+            val e by nav.currentBackStackEntryAsState()
+            val cur = e?.destination?.route ?: "dash"
+            Scaffold(
+              topBar = { TopAppBar(title = { Text("ZarinTrader") }) },
+              bottomBar = { NavigationBar {
+                listOf(
+                  Triple("dash", "داشبورد", Icons.Filled.Speed),
+                  Triple("market", "بازار", Icons.Filled.ShowChart),
+                  Triple("account", "حساب", Icons.Filled.AccountBalanceWallet),
+                  Triple("settings", "تنظیمات", Icons.Filled.Settings)
+                ).forEach { (r, l, i) ->
+                  NavigationBarItem(selected = cur == r, onClick = {
+                    nav.navigate(r) { popUpTo(nav.graph.startDestinationId) { saveState = true }; launchSingleTop = true; restoreState = true }
+                  }, icon = { Icon(i, null) }, label = { Text(l) })
+                }
+              } }
+            ) { p ->
+              NavHost(nav, startDestination = "dash", modifier = Modifier.padding(p)) {
+                composable("dash") { DashboardScreen() }
+                composable("market") { MarketScreen() }
+                composable("account") { AccountScreen() }
+                composable("settings") { SettingsScreen() }
+              }
+            }
+          }
+          E
+
+          cat > $B/ui/dashboard/DashboardScreen.kt <<'E'
+          package com.zarintrader.app.ui.dashboard
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.verticalScroll
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.unit.dp
+          import androidx.lifecycle.ViewModel
+          import androidx.lifecycle.viewModelScope
+          import androidx.lifecycle.viewmodel.compose.viewModel
+          import com.zarintrader.app.ZarinApp
+          import com.zarintrader.app.data.model.TradingStatus
+          import com.zarintrader.app.data.repo.ApiResult
+          import kotlinx.coroutines.launch
+          class DVM(app: ZarinApp) : ViewModel() {
+            private val r = app.repo
+            var s by mutableStateOf<TradingStatus?>(null)
+            var l by mutableStateOf(false)
+            var e by mutableStateOf<String?>(null)
+            var m by mutableStateOf<String?>(null)
+            fun refresh() { viewModelScope.launch { l = true; e = null
+              when (val x = r.tradingStatus()) { is ApiResult.Ok -> s = x.value; is ApiResult.Err -> e = x.message }
+              l = false } }
+            fun stop() { viewModelScope.launch { l = true; e = null
+              when (val x = r.emergencyStop()) { is ApiResult.Ok -> { s = x.value.status; m = x.value.message }; is ApiResult.Err -> e = x.message }
+              l = false } }
+          }
+          @Composable fun DashboardScreen() {
+            val app = LocalContext.current.applicationContext as ZarinApp
+            val vm: DVM = viewModel { DVM(app) }
+            LaunchedEffect(Unit) { vm.refresh() }
+            Column(Modifier.fillMaxSize().padding(16.dp).verticalScroll(rememberScrollState()),
+              verticalArrangement = Arrangement.spacedBy(10.dp)) {
+              Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("وضعیت سامانه", style = MaterialTheme.typography.titleLarge)
+                Spacer(Modifier.weight(1f))
+                if (vm.l) CircularProgressIndicator(Modifier.size(20.dp))
+                TextButton(onClick = { vm.refresh() }) { Text("به‌روزرسانی") }
+              }
+              vm.e?.let { Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
+                Text(it, Modifier.padding(12.dp)) } }
+              vm.s?.let { s ->
+                Line("Live trading", s.liveTradingEnabled, true)
+                Line("Auto trading", s.autoTradingEnabled, true)
+                Line("Emergency stop", s.emergencyStop, false)
+                Text("دلیل: ${s.emergencyReason}", style = MaterialTheme.typography.bodySmall)
+              }
+              Button(onClick = { vm.stop() }, enabled = !vm.l,
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFB00020)),
+                modifier = Modifier.fillMaxWidth()) { Text("توقف اضطراری") }
+              vm.m?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+            }
+          }
+          @Composable private fun Line(l: String, v: Boolean, g: Boolean) {
+            val c = if (v == g) Color(0xFF2E7D32) else Color(0xFFC62828)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+              Text(l, Modifier.weight(1f))
+              AssistChip(onClick = {}, label = { Text(if (v) "روشن" else "خاموش", color = c) })
+            }
+          }
+          E
+
+          cat > $B/ui/market/MarketScreen.kt <<'E'
+          package com.zarintrader.app.ui.market
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.lazy.LazyColumn
+          import androidx.compose.foundation.lazy.items
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.unit.dp
+          import androidx.lifecycle.ViewModel
+          import androidx.lifecycle.viewModelScope
+          import androidx.lifecycle.viewmodel.compose.viewModel
+          import com.zarintrader.app.ZarinApp
+          import com.zarintrader.app.data.repo.ApiResult
+          import kotlinx.coroutines.launch
+          import kotlinx.serialization.json.*
+          class MVM(app: ZarinApp) : ViewModel() {
+            private val r = app.repo
+            var i by mutableStateOf<List<JsonObject>>(emptyList())
+            var l by mutableStateOf(false)
+            var e by mutableStateOf<String?>(null)
+            fun load() { viewModelScope.launch { l = true; e = null
+              when (val x = r.symbols()) { is ApiResult.Ok -> i = x.value; is ApiResult.Err -> e = x.message }
+              l = false } }
+          }
+          @Composable fun MarketScreen() {
+            val app = LocalContext.current.applicationContext as ZarinApp
+            val vm: MVM = viewModel { MVM(app) }
+            LaunchedEffect(Unit) { vm.load() }
+            Column(Modifier.fillMaxSize()) {
+              Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("بازار", style = MaterialTheme.typography.titleLarge)
+                Spacer(Modifier.weight(1f))
+                if (vm.l) CircularProgressIndicator(Modifier.size(20.dp))
+                TextButton(onClick = { vm.load() }) { Text("بازخوانی") }
+              }
+              vm.e?.let { Text(it, Modifier.padding(12.dp), color = MaterialTheme.colorScheme.error) }
+              LazyColumn(Modifier.fillMaxSize()) {
+                items(vm.i) { s ->
+                  val sym = s["symbol"]?.jsonPrimitive?.contentOrNull ?: "?"
+                  ListItem(headlineContent = { Text(sym) }); HorizontalDivider()
+                }
+              }
+            }
+          }
+          E
+
+          cat > $B/ui/account/AccountScreen.kt <<'E'
+          package com.zarintrader.app.ui.account
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.lazy.LazyColumn
+          import androidx.compose.foundation.lazy.items
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.unit.dp
+          import androidx.lifecycle.ViewModel
+          import androidx.lifecycle.viewModelScope
+          import androidx.lifecycle.viewmodel.compose.viewModel
+          import com.zarintrader.app.ZarinApp
+          import com.zarintrader.app.data.model.Balance
+          import com.zarintrader.app.data.repo.ApiResult
+          import kotlinx.coroutines.launch
+          class AVM(app: ZarinApp) : ViewModel() {
+            private val r = app.repo
+            var i by mutableStateOf<List<Balance>>(emptyList())
+            var l by mutableStateOf(false)
+            var e by mutableStateOf<String?>(null)
+            fun load() { viewModelScope.launch { l = true; e = null
+              when (val x = r.balances()) { is ApiResult.Ok -> i = x.value; is ApiResult.Err -> e = x.message }
+              l = false } }
+          }
+          @Composable fun AccountScreen() {
+            val app = LocalContext.current.applicationContext as ZarinApp
+            val vm: AVM = viewModel { AVM(app) }
+            LaunchedEffect(Unit) { vm.load() }
+            Column(Modifier.fillMaxSize().padding(12.dp)) {
+              Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("موجودی", style = MaterialTheme.typography.titleLarge)
+                Spacer(Modifier.weight(1f))
+                if (vm.l) CircularProgressIndicator(Modifier.size(20.dp))
+                TextButton(onClick = { vm.load() }) { Text("بازخوانی") }
+              }
+              vm.e?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+              LazyColumn {
+                items(vm.i) { b ->
+                  ListItem(headlineContent = { Text(b.currency) },
+                    supportingContent = { Text("آزاد: ${b.available} / قفل: ${b.locked}") })
+                  HorizontalDivider()
+                }
+              }
+            }
+          }
+          E
+
+          cat > $B/ui/settings/SettingsScreen.kt <<'E'
+          package com.zarintrader.app.ui.settings
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.text.KeyboardOptions
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.text.input.KeyboardType
+          import androidx.compose.ui.text.input.PasswordVisualTransformation
+          import androidx.compose.ui.unit.dp
+          import com.zarintrader.app.ZarinApp
+          @Composable fun SettingsScreen() {
+            val app = LocalContext.current.applicationContext as ZarinApp
+            val p = app.prefs
+            var u by remember { mutableStateOf(p.getBaseUrl()) }
+            var k by remember { mutableStateOf(p.getApiKey() ?: "") }
+            var ok by remember { mutableStateOf(false) }
+            Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+              Text("تنظیمات اتصال", style = MaterialTheme.typography.titleLarge)
+              OutlinedTextField(u, { u = it; ok = false }, label = { Text("آدرس سرور (https://…)") },
+                singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                modifier = Modifier.fillMaxWidth())
+              OutlinedTextField(k, { k = it; ok = false }, label = { Text("X-API-Key") },
+                singleLine = true, visualTransformation = PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth())
+              Button(onClick = { p.setBaseUrl(u.trim()); p.setApiKey(k.trim()); app.apiClient.invalidate(); ok = true },
+                enabled = u.startsWith("https://") && k.length >= 16,
+                modifier = Modifier.fillMaxWidth()) { Text("ذخیره") }
+              if (ok) Text("ذخیره شد ✅", color = MaterialTheme.colorScheme.primary)
+            }
+          }
+          E
+
+          echo DONE
+
+      - name: Build
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: zarin-app-debug
+          path: app/build/outputs/apk/debug/*.apk
