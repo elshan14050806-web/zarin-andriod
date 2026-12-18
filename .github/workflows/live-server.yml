@@ -1,0 +1,69 @@
+name: Live Server
+
+on:
+  push:
+    paths:
+      - .github/workflows/live-server.yml
+  workflow_dispatch:
+
+jobs:
+  serve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install -r backend/requirements.txt
+
+      - name: Start server and tunnels
+        run: |
+          set -e
+          test -f backend/main.py
+          cd backend
+          export APP_API_KEY="ZarinLiveKey123456"
+          export ENABLE_LIVE_TRADING="true"
+          export APP_ENV="production"
+          nohup uvicorn main:app --host 127.0.0.1 --port 8000 > uvicorn.log 2>&1 &
+          cd ..
+          sleep 3
+          curl -s http://127.0.0.1:8000/health || (cat backend/uvicorn.log && exit 1)
+          echo ""
+
+          wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -O cloudflared
+          chmod +x cloudflared
+          nohup ./cloudflared tunnel --url http://127.0.0.1:8000 --no-autoupdate --protocol http2 > tunnel1.log 2>&1 &
+          nohup ssh -T -o StrictHostKeyChecking=accept-new -R 80:localhost:8000 nokey@localhost.run > tunnel2.log 2>&1 &
+
+          sleep 15
+          URL1=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' tunnel1.log | head -n 1 || true)
+          URL2=$(grep -oE 'https://[a-zA-Z0-9.-]+\.lhr\.life' tunnel2.log | head -n 1 || true)
+
+          echo "## ✅ سرور لایو آماده است!" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          if [ -n "$URL1" ]; then
+            echo "**آدرس ۱ (اصلی):**" >> $GITHUB_STEP_SUMMARY
+            echo "\`$URL1\`" >> $GITHUB_STEP_SUMMARY
+          fi
+          if [ -n "$URL2" ]; then
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "**آدرس ۲ (پشتیبان):**" >> $GITHUB_STEP_SUMMARY
+            echo "\`$URL2\`" >> $GITHUB_STEP_SUMMARY
+          fi
+          if [ -z "$URL1" ] && [ -z "$URL2" ]; then
+            echo "❌ خطا در ساخت تونل" >> $GITHUB_STEP_SUMMARY
+            tail -n 20 tunnel1.log >> $GITHUB_STEP_SUMMARY
+            exit 1
+          fi
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**کلید API (X-API-Key):** \`ZarinLiveKey123456\`" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "⚠️ این سرور حدود ۵ ساعت روشن می‌مونه." >> $GITHUB_STEP_SUMMARY
+
+          sleep 18000
