@@ -1,0 +1,890 @@
+name: Pretty App v2
+
+on:
+  push:
+    paths:
+      - .github/workflows/pretty-app.yml
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Write Backend
+        run: |
+          set -e
+          mkdir -p backend
+          cat > backend/main.py <<'EOF'
+          import os, sqlite3, secrets
+          from contextlib import contextmanager
+          from datetime import datetime, timezone
+          from pathlib import Path
+          import httpx
+          from fastapi import FastAPI, Depends, Header, HTTPException
+          from fastapi.middleware.cors import CORSMiddleware
+          from pydantic import BaseModel
+
+          APP_NAME = os.getenv("APP_NAME", "ZarinTrader")
+          APP_ENV = os.getenv("APP_ENV", "production")
+          APP_API_KEY = os.getenv("APP_API_KEY", "")
+          DATABASE_PATH = os.getenv("DATABASE_PATH", "/tmp/zarintrader.db")
+          ARZPLUS_BASE_URL = os.getenv("ARZPLUS_BASE_URL", "https://api.arzplus.net/api/v1/")
+          ARZPLUS_TOKEN = os.getenv("ARZPLUS_TOKEN", "")
+          ENABLE_LIVE_TRADING = os.getenv("ENABLE_LIVE_TRADING", "true").lower() == "true"
+          ENABLE_AUTO_TRADING = os.getenv("ENABLE_AUTO_TRADING", "false").lower() == "true"
+          MAX_ORDER_AMOUNT = float(os.getenv("MAX_ORDER_AMOUNT", "1000000000"))
+          REQUEST_TIMEOUT = int(os.getenv("REQUEST_TIMEOUT", "20"))
+
+          class Emergency:
+              def __init__(self):
+                  self._stopped = True
+                  self._reason = "Trading disabled by default"
+                  self._updated = datetime.now(timezone.utc).isoformat()
+              def stop(self, reason="Emergency stop activated"):
+                  self._stopped = True; self._reason = reason; self._updated = datetime.now(timezone.utc).isoformat()
+              def resume(self, reason="Trading enabled by user"):
+                  self._stopped = False; self._reason = reason; self._updated = datetime.now(timezone.utc).isoformat()
+              def status(self):
+                  return {"stopped": self._stopped, "reason": self._reason, "updated_at": self._updated}
+
+          emergency = Emergency()
+
+          @contextmanager
+          def db():
+              Path(DATABASE_PATH).parent.mkdir(parents=True, exist_ok=True)
+              conn = sqlite3.connect(DATABASE_PATH, timeout=30)
+              conn.row_factory = sqlite3.Row
+              try:
+                  with conn: yield conn
+              finally: conn.close()
+
+          def init_db():
+              with db() as c:
+                  c.execute("CREATE TABLE IF NOT EXISTS audit_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT, details TEXT, created_at TEXT)")
+                  c.execute("CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY AUTOINCREMENT, idempotency_key TEXT UNIQUE, symbol TEXT, side TEXT, order_type TEXT, amount REAL, price REAL, status TEXT, exchange_response TEXT, created_at TEXT)")
+
+          def audit(event, details):
+              with db() as c:
+                  c.execute("INSERT INTO audit_logs(event, details, created_at) VALUES (?,?,?)", (event, str(details), datetime.now(timezone.utc).isoformat()))
+
+          def verify_key(x_api_key: str = Header(default="", alias="X-API-Key")):
+              if not APP_API_KEY or len(APP_API_KEY) < 16: raise HTTPException(503, "API key not configured")
+              if not secrets.compare_digest(x_api_key, APP_API_KEY): raise HTTPException(401, "Invalid API key")
+              return True
+
+          def trading_status():
+              e = emergency.status()
+              return {"app_name": APP_NAME, "live_trading_enabled": ENABLE_LIVE_TRADING, "auto_trading_enabled": ENABLE_AUTO_TRADING,
+                      "emergency_stop": e["stopped"], "emergency_reason": e["reason"], "updated_at": e["updated_at"],
+                      "real_orders_allowed": ENABLE_LIVE_TRADING and not e["stopped"]}
+
+          async def arz(method, endpoint, params=None, json_body=None):
+              if not ARZPLUS_TOKEN: raise HTTPException(502, "ArzPlus token not configured")
+              url = f"{ARZPLUS_BASE_URL.rstrip('/')}/{endpoint.lstrip('/')}"
+              headers = {"Authorization": f"Token {ARZPLUS_TOKEN}", "Accept": "application/json"}
+              try:
+                  async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+                      r = await client.request(method, url, headers=headers, params=params, json=json_body)
+                  if r.status_code >= 400: raise HTTPException(502, f"ArzPlus HTTP {r.status_code}: {r.text[:200]}")
+                  return r.json()
+              except HTTPException: raise
+              except Exception: raise HTTPException(502, "Could not connect to ArzPlus")
+
+          def unwrap_list(raw):
+              if isinstance(raw, dict):
+                  for k in ("results", "data", "balances", "symbols", "items"):
+                      if k in raw and isinstance(raw[k], list): return raw[k]
+              return raw if isinstance(raw, list) else []
+
+          def map_balances(raw):
+              out = []
+              for item in unwrap_list(raw):
+                  if not isinstance(item, dict): continue
+                  cur = item.get("currency") or item.get("asset") or item.get("symbol") or item.get("coin") or item.get("name") or item.get("code") or ""
+                  avail = item.get("available")
+                  if avail is None: avail = item.get("free") or item.get("balance") or item.get("amount") or 0
+                  locked = item.get("locked") or item.get("blocked") or item.get("in_order") or 0
+                  try: avail = float(avail)
+                  except: avail = 0.0
+                  try: locked = float(locked)
+                  except: locked = 0.0
+                  out.append({"currency": str(cur), "available": avail, "locked": locked})
+              return out
+
+          def map_symbols(raw):
+              out = []
+              for item in unwrap_list(raw):
+                  if isinstance(item, dict):
+                      sym = item.get("symbol") or item.get("pair") or item.get("name") or item.get("code") or ""
+                      it = dict(item); it["symbol"] = str(sym); out.append(it)
+              return out
+
+          class OrderBody(BaseModel):
+              symbol: str; amount: float; side: str; order_type: str; market: str = "spot"; price: float | None = None; idempotency_key: str
+
+          app = FastAPI(title="ZarinTrader API", version="2.0.0")
+          app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=False, allow_methods=["GET", "POST"], allow_headers=["X-API-Key", "Content-Type"])
+
+          @app.on_event("startup")
+          def startup():
+              init_db(); audit("startup", {"env": APP_ENV})
+
+          @app.get("/health")
+          def health(): return {"status": "ok", "app_name": APP_NAME, "version": "2.0.0"}
+
+          @app.get("/trading/status", dependencies=[Depends(verify_key)])
+          def status(): return trading_status()
+
+          @app.post("/trading/resume", dependencies=[Depends(verify_key)])
+          def resume():
+              emergency.resume("Trading enabled via API"); audit("resume", "via API")
+              return {"success": True, "message": "Trading enabled", "status": trading_status()}
+
+          @app.post("/trading/emergency-stop", dependencies=[Depends(verify_key)])
+          def stop():
+              emergency.stop("Emergency stop via API"); audit("stop", "via API")
+              return {"success": True, "message": "Emergency stop activated", "status": trading_status()}
+
+          @app.post("/orders", dependencies=[Depends(verify_key)])
+          async def place_order(order: OrderBody):
+              if emergency.is_stopped(): raise HTTPException(400, "ابتدا دکمه فعال‌سازی معامله را بزنید")
+              if not ENABLE_LIVE_TRADING: raise HTTPException(400, "معامله زنده غیرفعال است")
+              if order.amount <= 0 or order.amount > MAX_ORDER_AMOUNT: raise HTTPException(400, "مقدار نامعتبر است")
+              if order.order_type == "limit" and order.price is None: raise HTTPException(400, "سفارش محدود نیاز به قیمت دارد")
+              if order.order_type == "market" and order.price is not None: raise HTTPException(400, "سفارش بازار نباید قیمت داشته باشد")
+              with db() as c:
+                  ex = c.execute("SELECT id,status,exchange_response FROM orders WHERE idempotency_key=?", (order.idempotency_key,)).fetchone()
+              if ex: return {"ok": True, "duplicate": True, "id": ex["id"], "status": ex["status"]}
+              with db() as c:
+                  cur = c.execute("INSERT INTO orders(idempotency_key,symbol,side,order_type,amount,price,status,created_at) VALUES (?,?,?,?,?,?,?,?)",
+                      (order.idempotency_key, order.symbol, order.side, order.order_type, order.amount, order.price, "pending", datetime.now(timezone.utc).isoformat()))
+                  oid = cur.lastrowid
+              payload = {"symbol": order.symbol, "side": order.side, "type": order.order_type, "amount": order.amount}
+              if order.price is not None: payload["price"] = order.price
+              try:
+                  raw = await arz("POST", "market/orders/", json_body=payload)
+                  with db() as c: c.execute("UPDATE orders SET status=?, exchange_response=? WHERE id=?", ("submitted", str(raw)[:1000], oid))
+                  return {"ok": True, "id": oid, "status": "submitted", "exchange_response": raw}
+              except HTTPException as e:
+                  with db() as c: c.execute("UPDATE orders SET status=?, exchange_response=? WHERE id=?", ("failed", str(e.detail), oid))
+                  raise
+
+          @app.get("/market/symbols")
+          async def symbols(): return map_symbols(await arz("GET", "market/symbols/"))
+
+          @app.get("/market/symbol/{symbol}")
+          async def symbol(symbol: str): return await arz("GET", f"market/symbols/{symbol}/")
+
+          @app.get("/market/depth/{symbol}")
+          async def depth(symbol: str): return await arz("GET", f"market/depth/{symbol}/")
+
+          @app.get("/market/trades/{symbol}")
+          async def trades(symbol: str): return await arz("GET", "market/trades/", {"symbol": symbol})
+
+          @app.get("/account/balances", dependencies=[Depends(verify_key)])
+          async def balances(): return map_balances(await arz("GET", "wallet/balance/"))
+
+          @app.get("/account/orders", dependencies=[Depends(verify_key)])
+          async def orders(): return await arz("GET", "market/orders/")
+          EOF
+          git config user.name "bot" && git config user.email "bot@github.com"
+          git add backend/main.py
+          git commit -m "update backend v2 [skip ci]" || true
+          git push || true
+
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+
+      - name: SDK
+        run: |
+          echo "y" | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null 2>&1 || true
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-34" "build-tools;34.0.0" > /dev/null 2>&1 || true
+
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+
+      - name: Create Pretty Project
+        run: |
+          set -e
+          B=app/src/main/java/com/zarintrader/app
+          mkdir -p $B/data/api $B/data/model $B/data/prefs $B/data/repo
+          mkdir -p $B/ui/theme $B/ui/nav $B/ui/dashboard $B/ui/market $B/ui/account $B/ui/settings $B/ui/order
+          mkdir -p app/src/main/res/values
+
+          cat > settings.gradle.kts <<'E'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS); repositories { google(); mavenCentral() } }
+          rootProject.name = "zarin-android"
+          include(":app")
+          E
+
+          cat > build.gradle.kts <<'E'
+          plugins {
+            id("com.android.application") version "8.5.2" apply false
+            id("org.jetbrains.kotlin.android") version "2.0.20" apply false
+            id("org.jetbrains.kotlin.plugin.compose") version "2.0.20" apply false
+            id("org.jetbrains.kotlin.plugin.serialization") version "2.0.20" apply false
+          }
+          E
+
+          cat > gradle.properties <<'E'
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=true
+          kotlin.code.style=official
+          E
+
+          cat > app/build.gradle.kts <<'E'
+          plugins {
+            id("com.android.application"); id("org.jetbrains.kotlin.android")
+            id("org.jetbrains.kotlin.plugin.compose"); id("org.jetbrains.kotlin.plugin.serialization")
+          }
+          android {
+            namespace = "com.zarintrader.app"; compileSdk = 34
+            defaultConfig { applicationId = "com.zarintrader.app"; minSdk = 26; targetSdk = 34; versionCode = 3; versionName = "2.0" }
+            buildFeatures { compose = true }
+            compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+            kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+            val b = platform("androidx.compose:compose-bom:2024.09.02")
+            implementation(b)
+            implementation("androidx.activity:activity-compose:1.9.2")
+            implementation("androidx.compose.material3:material3")
+            implementation("androidx.compose.material:material-icons-extended")
+            implementation("androidx.navigation:navigation-compose:2.8.1")
+            implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.6")
+            implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.6")
+            implementation("com.squareup.retrofit2:retrofit:2.11.0")
+            implementation("com.jakewharton.retrofit:retrofit2-kotlinx-serialization-converter:1.0.0")
+            implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
+            implementation("com.squareup.okhttp3:logging-interceptor:4.12.0")
+            implementation("androidx.security:security-crypto:1.1.0-alpha06")
+          }
+          E
+
+          cat > app/src/main/AndroidManifest.xml <<'E'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET" />
+            <application android:name=".ZarinApp" android:allowBackup="false" android:label="ZarinTrader"
+              android:supportsRtl="true" android:usesCleartextTraffic="false" android:theme="@style/Theme.Zarin">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /></intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          E
+
+          cat > app/src/main/res/values/themes.xml <<'E'
+          <resources><style name="Theme.Zarin" parent="android:Theme.Material.NoActionBar" /></resources>
+          E
+
+          cat > $B/data/model/Models.kt <<'E'
+          package com.zarintrader.app.data.model
+          import kotlinx.serialization.SerialName
+          import kotlinx.serialization.Serializable
+          import kotlinx.serialization.json.JsonObject
+
+          @Serializable data class TradingStatus(
+            @SerialName("app_name") val appName: String,
+            @SerialName("live_trading_enabled") val liveTradingEnabled: Boolean,
+            @SerialName("auto_trading_enabled") val autoTradingEnabled: Boolean,
+            @SerialName("emergency_stop") val emergencyStop: Boolean,
+            @SerialName("emergency_reason") val emergencyReason: String,
+            @SerialName("updated_at") val updatedAt: String,
+            @SerialName("real_orders_allowed") val realOrdersAllowed: Boolean)
+
+          @Serializable data class EmergencyStopResponse(val success: Boolean, val message: String, val status: TradingStatus)
+          @Serializable data class Balance(val currency: String, val available: Double, val locked: Double = 0.0)
+          @Serializable data class OrderPayload(
+            val symbol: String, val amount: Double, val side: String,
+            @SerialName("order_type") val orderType: String, val market: String = "spot",
+            val price: Double? = null, @SerialName("idempotency_key") val idempotencyKey: String)
+
+          typealias RawList = List<JsonObject>
+          typealias RawJson = JsonObject
+          E
+
+          cat > $B/data/prefs/SecurePrefs.kt <<'E'
+          package com.zarintrader.app.data.prefs
+          import android.content.Context
+          import androidx.security.crypto.EncryptedSharedPreferences
+          import androidx.security.crypto.MasterKey
+          class SecurePrefs(c: Context) {
+            private val mk = MasterKey.Builder(c).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build()
+            private val p = EncryptedSharedPreferences.create(c, "zarin_secure", mk,
+              EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+              EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM)
+            fun getBaseUrl() = p.getString("base_url", null) ?: ""
+            fun setBaseUrl(u: String) { p.edit().putString("base_url", if (u.endsWith("/")) u else "$u/").apply() }
+            fun getApiKey() = p.getString("api_key", null)
+            fun setApiKey(k: String) { p.edit().putString("api_key", k).apply() }
+          }
+          E
+
+          cat > $B/data/api/AuthInterceptor.kt <<'E'
+          package com.zarintrader.app.data.api
+          import com.zarintrader.app.data.prefs.SecurePrefs
+          import okhttp3.Interceptor
+          import okhttp3.Response
+          class AuthInterceptor(private val p: SecurePrefs) : Interceptor {
+            override fun intercept(c: Interceptor.Chain): Response {
+              val k = p.getApiKey()
+              val r = if (k.isNullOrBlank()) c.request() else c.request().newBuilder().addHeader("X-API-Key", k).build()
+              return c.proceed(r)
+            }
+          }
+          E
+
+          cat > $B/data/api/ApiService.kt <<'E'
+          package com.zarintrader.app.data.api
+          import com.zarintrader.app.data.model.*
+          import retrofit2.http.*
+          interface ApiService {
+            @GET("trading/status") suspend fun tradingStatus(): TradingStatus
+            @POST("trading/emergency-stop") suspend fun emergencyStop(): EmergencyStopResponse
+            @POST("trading/resume") suspend fun resumeTrading(): JsonObject
+            @POST("orders") suspend fun placeOrder(@Body body: OrderPayload): JsonObject
+            @GET("market/symbols") suspend fun symbols(): RawList
+            @GET("account/balances") suspend fun balances(): List<Balance>
+          }
+          E
+
+          cat > $B/data/api/ApiClient.kt <<'E'
+          package com.zarintrader.app.data.api
+          import com.jakewharton.retrofit2.converter.kotlinx.serialization.asConverterFactory
+          import com.zarintrader.app.data.prefs.SecurePrefs
+          import kotlinx.serialization.json.Json
+          import okhttp3.MediaType.Companion.toMediaType
+          import okhttp3.OkHttpClient
+          import retrofit2.Retrofit
+          import java.util.concurrent.TimeUnit
+          class ApiClient(private val p: SecurePrefs) {
+            private val j = Json { ignoreUnknownKeys = true; explicitNulls = false }
+            @Volatile private var c: Pair<String, ApiService>? = null
+            fun service(): ApiService {
+              val base = p.getBaseUrl()
+              c?.let { if (it.first == base) return it.second }
+              val r = Retrofit.Builder().baseUrl(base)
+                .client(OkHttpClient.Builder().addInterceptor(AuthInterceptor(p))
+                  .connectTimeout(15, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS).build())
+                .addConverterFactory(j.asConverterFactory("application/json".toMediaType())).build()
+                .create(ApiService::class.java)
+              c = base to r; return r
+            }
+            fun invalidate() { c = null }
+          }
+          E
+
+          cat > $B/data/repo/TradingRepository.kt <<'E'
+          package com.zarintrader.app.data.repo
+          import com.zarintrader.app.data.api.ApiClient
+          import com.zarintrader.app.data.model.OrderPayload
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.withContext
+          import retrofit2.HttpException
+          import java.io.IOException
+          sealed class ApiResult<out T> {
+            data class Ok<T>(val value: T) : ApiResult<T>()
+            data class Err(val message: String, val code: Int? = null) : ApiResult<Nothing>()
+          }
+          class TradingRepository(private val api: ApiClient) {
+            private suspend fun <T> c(b: suspend () -> T): ApiResult<T> = withContext(Dispatchers.IO) {
+              try { ApiResult.Ok(b()) }
+              catch (e: HttpException) {
+                val body = try { e.response()?.errorBody()?.string() } catch (_: Exception) { null }
+                ApiResult.Err(when (e.code()) {
+                  401 -> "کلید API نامعتبر است"
+                  400 -> body ?: "درخواست نامعتبر"
+                  502 -> body ?: "ArzPlus در دسترس نیست"
+                  503 -> "احراز هویت تنظیم نشده"
+                  else -> "خطای ${e.code()}: ${body ?: ""}"
+                }, e.code())
+              }
+              catch (e: IOException) { ApiResult.Err("اتصال به سرور برقرار نشد") }
+              catch (e: Exception) { ApiResult.Err(e.message ?: "خطای ناشناخته") }
+            }
+            suspend fun tradingStatus() = c { api.service().tradingStatus() }
+            suspend fun emergencyStop() = c { api.service().emergencyStop() }
+            suspend fun resumeTrading() = c { api.service().resumeTrading() }
+            suspend fun placeOrder(body: OrderPayload) = c { api.service().placeOrder(body) }
+            suspend fun symbols() = c { api.service().symbols() }
+            suspend fun balances() = c { api.service().balances() }
+          }
+          E
+
+          cat > $B/ZarinApp.kt <<'E'
+          package com.zarintrader.app
+          import android.app.Application
+          import com.zarintrader.app.data.api.ApiClient
+          import com.zarintrader.app.data.prefs.SecurePrefs
+          import com.zarintrader.app.data.repo.TradingRepository
+          class ZarinApp : Application() {
+            lateinit var prefs: SecurePrefs
+            lateinit var apiClient: ApiClient
+            lateinit var repo: TradingRepository
+            override fun onCreate() {
+              super.onCreate(); prefs = SecurePrefs(this); apiClient = ApiClient(prefs); repo = TradingRepository(apiClient)
+            }
+          }
+          E
+
+          cat > $B/MainActivity.kt <<'E'
+          package com.zarintrader.app
+          import android.os.Bundle
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.setContent
+          import androidx.activity.enableEdgeToEdge
+          import com.zarintrader.app.ui.nav.AppNav
+          import com.zarintrader.app.ui.theme.ZarinTheme
+          class MainActivity : ComponentActivity() {
+            override fun onCreate(s: Bundle?) { super.onCreate(s); enableEdgeToEdge(); setContent { ZarinTheme { AppNav() } } }
+          }
+          E
+
+          cat > $B/ui/theme/Theme.kt <<'E'
+          package com.zarintrader.app.ui.theme
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.Composable
+          import androidx.compose.ui.graphics.Color
+          val Bg = Color(0xFF0D1117)
+          val Surface = Color(0xFF161B22)
+          val CardBg = Color(0xFF1F2630)
+          val Gold = Color(0xFFF5B301)
+          val Green = Color(0xFF2ECC71)
+          val Red = Color(0xFFE74C3C)
+          @Composable fun ZarinTheme(c: @Composable () -> Unit) {
+            MaterialTheme(colorScheme = darkColorScheme(
+              primary = Gold, onPrimary = Color.Black, background = Bg, surface = Surface, onSurface = Color(0xFFE6EDF3)
+            ), content = c)
+          }
+          E
+
+          cat > $B/ui/nav/AppNav.kt <<'E'
+          package com.zarintrader.app.ui.nav
+          import androidx.compose.foundation.layout.padding
+          import androidx.compose.material.icons.Icons
+          import androidx.compose.material.icons.filled.*
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Modifier
+          import androidx.navigation.compose.*
+          import com.zarintrader.app.ui.account.AccountScreen
+          import com.zarintrader.app.ui.dashboard.DashboardScreen
+          import com.zarintrader.app.ui.market.MarketScreen
+          import com.zarintrader.app.ui.order.OrderScreen
+          import com.zarintrader.app.ui.settings.SettingsScreen
+          @OptIn(ExperimentalMaterial3Api::class)
+          @Composable fun AppNav() {
+            val nav = rememberNavController()
+            val e by nav.currentBackStackEntryAsState()
+            val cur = e?.destination?.route ?: "dash"
+            Scaffold(
+              topBar = { TopAppBar(title = { Text("زرین‌تریدر", color = MaterialTheme.colorScheme.primary) }, colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface)) },
+              bottomBar = { NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
+                listOf(
+                  Triple("dash", "داشبورد", Icons.Filled.Speed),
+                  Triple("market", "بازار", Icons.Filled.ShowChart),
+                  Triple("order", "معامله", Icons.Filled.SwapHoriz),
+                  Triple("account", "حساب", Icons.Filled.AccountBalanceWallet),
+                  Triple("settings", "تنظیمات", Icons.Filled.Settings)
+                ).forEach { (r, l, i) ->
+                  NavigationBarItem(selected = cur == r, onClick = {
+                    nav.navigate(r) { popUpTo(nav.graph.startDestinationId) { saveState = true }; launchSingleTop = true; restoreState = true }
+                  }, icon = { Icon(i, null) }, label = { Text(l) })
+                }
+              } }
+            ) { p ->
+              NavHost(nav, startDestination = "dash", modifier = Modifier.padding(p)) {
+                composable("dash") { DashboardScreen() }
+                composable("market") { MarketScreen() }
+                composable("order") { OrderScreen() }
+                composable("account") { AccountScreen() }
+                composable("settings") { SettingsScreen() }
+              }
+            }
+          }
+          E
+
+          cat > $B/ui/dashboard/DashboardScreen.kt <<'E'
+          package com.zarintrader.app.ui.dashboard
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.foundation.verticalScroll
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.unit.dp
+          import androidx.lifecycle.ViewModel
+          import androidx.lifecycle.viewModelScope
+          import androidx.lifecycle.viewmodel.compose.viewModel
+          import com.zarintrader.app.ZarinApp
+          import com.zarintrader.app.data.model.TradingStatus
+          import com.zarintrader.app.data.repo.ApiResult
+          import com.zarintrader.app.ui.theme.CardBg
+          import com.zarintrader.app.ui.theme.Green
+          import com.zarintrader.app.ui.theme.Red
+          import kotlinx.coroutines.launch
+
+          class DVM(app: ZarinApp) : ViewModel() {
+            private val r = app.repo
+            var s by mutableStateOf<TradingStatus?>(null)
+            var l by mutableStateOf(false)
+            var e by mutableStateOf<String?>(null)
+            var m by mutableStateOf<String?>(null)
+            fun refresh() { viewModelScope.launch { l = true; e = null
+              when (val x = r.tradingStatus()) { is ApiResult.Ok -> s = x.value; is ApiResult.Err -> e = x.message }
+              l = false } }
+            fun stop() { viewModelScope.launch { l = true; e = null
+              when (val x = r.emergencyStop()) { is ApiResult.Ok -> { s = x.value.status; m = x.value.message }; is ApiResult.Err -> e = x.message }
+              l = false } }
+            fun resume() { viewModelScope.launch { l = true; e = null
+              when (val x = r.resumeTrading()) { is ApiResult.Ok -> { m = "✅ معامله فعال شد"; refresh() }; is ApiResult.Err -> e = x.message }
+              l = false } }
+          }
+
+          @Composable fun DashboardScreen() {
+            val app = LocalContext.current.applicationContext as ZarinApp
+            val vm: DVM = viewModel { DVM(app) }
+            LaunchedEffect(Unit) { vm.refresh() }
+            Column(Modifier.fillMaxSize().padding(16.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+              Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("وضعیت سامانه", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.weight(1f))
+                if (vm.l) CircularProgressIndicator(Modifier.size(20.dp))
+                TextButton(onClick = { vm.refresh() }) { Text("به‌روزرسانی") }
+              }
+              vm.e?.let { Card(shape = RoundedCornerShape(14.dp), colors = CardDefaults.cardColors(containerColor = Red.copy(alpha = 0.15f))) {
+                Text(it, Modifier.padding(14.dp), color = Red) } }
+              vm.s?.let { s ->
+                Card(shape = RoundedCornerShape(18.dp), colors = CardDefaults.cardColors(containerColor = CardBg), modifier = Modifier.fillMaxWidth()) {
+                  Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    StatusRow("معامله زنده (Live)", s.liveTradingEnabled, true)
+                    StatusRow("معامله خودکار", s.autoTradingEnabled, true)
+                    StatusRow("توقف اضطراری", s.emergencyStop, false)
+                    StatusRow("اجازه سفارش واقعی", s.realOrdersAllowed, true)
+                    Text("دلیل: ${s.emergencyReason}", style = MaterialTheme.typography.bodySmall, color = Color(0xFF8B949E))
+                  }
+                }
+                if (s.emergencyStop) {
+                  Button(onClick = { vm.resume() }, enabled = !vm.l, colors = ButtonDefaults.buttonColors(containerColor = Green),
+                    shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth().height(54.dp)) {
+                    Text("🟢 فعال‌سازی معامله (رفع توقف)", fontWeight = FontWeight.Bold)
+                  }
+                }
+              }
+              Button(onClick = { vm.stop() }, enabled = !vm.l, colors = ButtonDefaults.buttonColors(containerColor = Red),
+                shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth().height(54.dp)) {
+                Text("🛑 توقف اضطراری", fontWeight = FontWeight.Bold)
+              }
+              vm.m?.let { Text(it, color = Green, fontWeight = FontWeight.SemiBold) }
+            }
+          }
+
+          @Composable private fun StatusRow(label: String, value: Boolean, goodWhenTrue: Boolean) {
+            val good = value == goodWhenTrue
+            val color = if (good) Green else Red
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+              Text(label, Modifier.weight(1f))
+              Surface(color = color.copy(alpha = 0.18f), shape = RoundedCornerShape(20.dp)) {
+                Text(if (value) "روشن" else "خاموش", Modifier.padding(horizontal = 14.dp, vertical = 6.dp), color = color, fontWeight = FontWeight.Bold)
+              }
+            }
+          }
+          E
+
+          cat > $B/ui/market/MarketScreen.kt <<'E'
+          package com.zarintrader.app.ui.market
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.lazy.LazyColumn
+          import androidx.compose.foundation.lazy.items
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.unit.dp
+          import androidx.lifecycle.ViewModel
+          import androidx.lifecycle.viewModelScope
+          import androidx.lifecycle.viewmodel.compose.viewModel
+          import com.zarintrader.app.ZarinApp
+          import com.zarintrader.app.data.repo.ApiResult
+          import com.zarintrader.app.ui.theme.CardBg
+          import kotlinx.coroutines.launch
+          import kotlinx.serialization.json.*
+
+          class MVM(app: ZarinApp) : ViewModel() {
+            private val r = app.repo
+            var i by mutableStateOf<List<JsonObject>>(emptyList())
+            var l by mutableStateOf(false)
+            var e by mutableStateOf<String?>(null)
+            fun load() { viewModelScope.launch { l = true; e = null
+              when (val x = r.symbols()) { is ApiResult.Ok -> i = x.value; is ApiResult.Err -> e = x.message }
+              l = false } }
+          }
+
+          @Composable fun MarketScreen() {
+            val app = LocalContext.current.applicationContext as ZarinApp
+            val vm: MVM = viewModel { MVM(app) }
+            var query by remember { mutableStateOf("") }
+            LaunchedEffect(Unit) { vm.load() }
+            val filtered = vm.i.filter { (it["symbol"]?.jsonPrimitive?.contentOrNull ?: "").contains(query, ignoreCase = true) }
+
+            Column(Modifier.fillMaxSize().padding(12.dp)) {
+              Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("بازار", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.weight(1f))
+                if (vm.l) CircularProgressIndicator(Modifier.size(20.dp))
+                TextButton(onClick = { vm.load() }) { Text("بازخوانی") }
+              }
+              OutlinedTextField(query, { query = it }, label = { Text("جستجوی نماد...") }, singleLine = true,
+                shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp))
+              vm.e?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(8.dp)) }
+              LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(filtered) { s ->
+                  val sym = s["symbol"]?.jsonPrimitive?.contentOrNull ?: "?"
+                  Card(shape = RoundedCornerShape(14.dp), colors = CardDefaults.cardColors(containerColor = CardBg), modifier = Modifier.fillMaxWidth()) {
+                    Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                      Text(sym, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                      Text("فعال", color = Color(0xFF2ECC71), style = MaterialTheme.typography.bodySmall)
+                    }
+                  }
+                }
+              }
+            }
+          }
+          E
+
+          cat > $B/ui/order/OrderScreen.kt <<'E'
+          package com.zarintrader.app.ui.order
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.foundation.text.KeyboardOptions
+          import androidx.compose.foundation.verticalScroll
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.text.input.KeyboardType
+          import androidx.compose.ui.unit.dp
+          import androidx.lifecycle.ViewModel
+          import androidx.lifecycle.viewModelScope
+          import androidx.lifecycle.viewmodel.compose.viewModel
+          import com.zarintrader.app.ZarinApp
+          import com.zarintrader.app.data.model.OrderPayload
+          import com.zarintrader.app.data.repo.ApiResult
+          import com.zarintrader.app.ui.theme.CardBg
+          import com.zarintrader.app.ui.theme.Green
+          import com.zarintrader.app.ui.theme.Red
+          import kotlinx.coroutines.launch
+          import java.util.UUID
+
+          class OVM(app: ZarinApp) : ViewModel() {
+            private val r = app.repo
+            var loading by mutableStateOf(false)
+            var msg by mutableStateOf<String?>(null)
+            var err by mutableStateOf<String?>(null)
+            fun submit(symbol: String, side: String, type: String, amount: Double, price: Double?) {
+              viewModelScope.launch {
+                loading = true; msg = null; err = null
+                val payload = OrderPayload(symbol = symbol.trim().uppercase(), amount = amount, side = side,
+                  orderType = type, market = "spot", price = if (type == "limit") price else null, idempotencyKey = UUID.randomUUID().toString())
+                when (val res = r.placeOrder(payload)) {
+                  is ApiResult.Ok -> msg = "✅ سفارش ثبت شد"
+                  is ApiResult.Err -> err = res.message
+                }
+                loading = false
+              }
+            }
+          }
+
+          @Composable fun OrderScreen() {
+            val app = LocalContext.current.applicationContext as ZarinApp
+            val vm: OVM = viewModel { OVM(app) }
+            var symbol by remember { mutableStateOf("USDTIRT") }
+            var amount by remember { mutableStateOf("") }
+            var price by remember { mutableStateOf("") }
+            var side by remember { mutableStateOf("buy") }
+            var type by remember { mutableStateOf("market") }
+
+            Column(Modifier.fillMaxSize().padding(16.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+              Text("ثبت سفارش", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+
+              Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { side = "buy" }, colors = ButtonDefaults.buttonColors(containerColor = if (side == "buy") Green else CardBg),
+                  shape = RoundedCornerShape(12.dp), modifier = Modifier.weight(1f)) { Text("خرید", color = Color.White) }
+                Button(onClick = { side = "sell" }, colors = ButtonDefaults.buttonColors(containerColor = if (side == "sell") Red else CardBg),
+                  shape = RoundedCornerShape(12.dp), modifier = Modifier.weight(1f)) { Text("فروش", color = Color.White) }
+              }
+
+              Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { type = "market" }, shape = RoundedCornerShape(12.dp), modifier = Modifier.weight(1f)) {
+                  Text("بازار", color = if (type == "market") MaterialTheme.colorScheme.primary else Color.Gray)
+                }
+                OutlinedButton(onClick = { type = "limit" }, shape = RoundedCornerShape(12.dp), modifier = Modifier.weight(1f)) {
+                  Text("محدود", color = if (type == "limit") MaterialTheme.colorScheme.primary else Color.Gray)
+                }
+              }
+
+              OutlinedTextField(symbol, { symbol = it }, label = { Text("نماد (مثلاً BTCIRT)") }, singleLine = true,
+                shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth())
+              OutlinedTextField(amount, { amount = it }, label = { Text("مقدار") }, singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth())
+              if (type == "limit") {
+                OutlinedTextField(price, { price = it }, label = { Text("قیمت") }, singleLine = true,
+                  keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth())
+              }
+
+              Button(
+                onClick = {
+                  val amt = amount.toDoubleOrNull(); val pr = price.toDoubleOrNull()
+                  if (amt == null || amt <= 0) { vm.err = "مقدار را درست وارد کن"; return@Button }
+                  if (type == "limit" && (pr == null || pr <= 0)) { vm.err = "قیمت لازم است"; return@Button }
+                  vm.submit(symbol, side, type, amt, pr)
+                },
+                enabled = !vm.loading, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth().height(54.dp)
+              ) {
+                if (vm.loading) CircularProgressIndicator(Modifier.size(20.dp)) else Text("ارسال سفارش", fontWeight = FontWeight.Bold)
+              }
+              vm.err?.let { Text(it, color = Red) }
+              vm.msg?.let { Text(it, color = Green) }
+            }
+          }
+          E
+
+          cat > $B/ui/account/AccountScreen.kt <<'E'
+          package com.zarintrader.app.ui.account
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.lazy.LazyColumn
+          import androidx.compose.foundation.lazy.items
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.unit.dp
+          import androidx.lifecycle.ViewModel
+          import androidx.lifecycle.viewModelScope
+          import androidx.lifecycle.viewmodel.compose.viewModel
+          import com.zarintrader.app.ZarinApp
+          import com.zarintrader.app.data.model.Balance
+          import com.zarintrader.app.data.repo.ApiResult
+          import com.zarintrader.app.ui.theme.CardBg
+          import com.zarintrader.app.ui.theme.Gold
+          import kotlinx.coroutines.launch
+
+          class AVM(app: ZarinApp) : ViewModel() {
+            private val r = app.repo
+            var i by mutableStateOf<List<Balance>>(emptyList())
+            var l by mutableStateOf(false)
+            var e by mutableStateOf<String?>(null)
+            fun load() { viewModelScope.launch { l = true; e = null
+              when (val x = r.balances()) { is ApiResult.Ok -> i = x.value.sortedByDescending { it.available }; is ApiResult.Err -> e = x.message }
+              l = false } }
+          }
+
+          @Composable fun AccountScreen() {
+            val app = LocalContext.current.applicationContext as ZarinApp
+            val vm: AVM = viewModel { AVM(app) }
+            var onlyNonZero by remember { mutableStateOf(false) }
+            LaunchedEffect(Unit) { vm.load() }
+            val list = if (onlyNonZero) vm.i.filter { it.available > 0 } else vm.i
+
+            Column(Modifier.fillMaxSize().padding(12.dp)) {
+              Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("موجودی", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.weight(1f))
+                if (vm.l) CircularProgressIndicator(Modifier.size(20.dp))
+                TextButton(onClick = { vm.load() }) { Text("بازخوانی") }
+              }
+              Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 6.dp)) {
+                Switch(checked = onlyNonZero, onCheckedChange = { onlyNonZero = it })
+                Spacer(Modifier.width(8.dp))
+                Text("فقط دارایی‌های غیرصفر")
+              }
+              vm.e?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+              LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(list) { b ->
+                  Card(shape = RoundedCornerShape(14.dp), colors = CardDefaults.cardColors(containerColor = CardBg), modifier = Modifier.fillMaxWidth()) {
+                    Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                      Text(b.currency, fontWeight = FontWeight.Bold, color = Gold, modifier = Modifier.width(70.dp))
+                      Column(Modifier.weight(1f)) {
+                        Text("آزاد: ${b.available}", fontWeight = FontWeight.SemiBold)
+                        Text("قفل: ${b.locked}", style = MaterialTheme.typography.bodySmall, color = Color(0xFF8B949E))
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+          E
+
+          cat > $B/ui/settings/SettingsScreen.kt <<'E'
+          package com.zarintrader.app.ui.settings
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.foundation.text.KeyboardOptions
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.text.input.KeyboardType
+          import androidx.compose.ui.text.input.PasswordVisualTransformation
+          import androidx.compose.ui.unit.dp
+          import com.zarintrader.app.ZarinApp
+          import com.zarintrader.app.ui.theme.CardBg
+          import com.zarintrader.app.ui.theme.Gold
+          @Composable fun SettingsScreen() {
+            val app = LocalContext.current.applicationContext as ZarinApp
+            val p = app.prefs
+            var u by remember { mutableStateOf(p.getBaseUrl()) }
+            var k by remember { mutableStateOf(p.getApiKey() ?: "") }
+            var ok by remember { mutableStateOf(false) }
+            Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+              Text("تنظیمات اتصال", style = MaterialTheme.typography.titleLarge)
+              Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = CardBg)) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                  OutlinedTextField(u, { u = it; ok = false }, label = { Text("آدرس سرور (https://…)") },
+                    singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                    shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth())
+                  OutlinedTextField(k, { k = it; ok = false }, label = { Text("X-API-Key") },
+                    singleLine = true, visualTransformation = PasswordVisualTransformation(),
+                    shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth())
+                }
+              }
+              Button(onClick = { p.setBaseUrl(u.trim()); p.setApiKey(k.trim()); app.apiClient.invalidate(); ok = true },
+                enabled = u.startsWith("https://") && k.length >= 16, shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth().height(52.dp)) { Text("ذخیره") }
+              if (ok) Text("ذخیره شد ✅", color = Gold)
+            }
+          }
+          E
+
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v2.0.${{ github.run_number }}
+          name: ZarinTrader v2.0.${{ github.run_number }} (Pretty)
+          files: app/build/outputs/apk/debug/app-debug.apk
