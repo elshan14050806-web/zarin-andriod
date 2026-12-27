@@ -99,6 +99,75 @@ async def arz(method: str, endpoint: str, params=None):
     except Exception:
         raise HTTPException(502, "Could not connect to ArzPlus API.")
 
+def unwrap_list(raw):
+    if isinstance(raw, dict):
+        for k in ("results", "data", "balances", "symbols", "items"):
+            if k in raw and isinstance(raw[k], list):
+                return raw[k]
+    return raw if isinstance(raw, list) else []
+
+def map_balances(raw):
+    items = unwrap_list(raw)
+    out = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        currency = (
+            item.get("currency")
+            or item.get("asset")
+            or item.get("symbol")
+            or item.get("coin")
+            or item.get("name")
+            or item.get("code")
+            or ""
+        )
+        available = item.get("available")
+        if available is None:
+            available = item.get("free")
+        if available is None:
+            available = item.get("balance")
+        if available is None:
+            available = item.get("amount")
+        if available is None:
+            available = 0
+        locked = (
+            item.get("locked")
+            or item.get("blocked")
+            or item.get("in_order")
+            or 0
+        )
+        try:
+            available = float(available)
+        except Exception:
+            available = 0.0
+        try:
+            locked = float(locked)
+        except Exception:
+            locked = 0.0
+        out.append({
+            "currency": str(currency),
+            "available": available,
+            "locked": locked,
+        })
+    return out
+
+def map_symbols(raw):
+    items = unwrap_list(raw)
+    out = []
+    for item in items:
+        if isinstance(item, dict):
+            sym = (
+                item.get("symbol")
+                or item.get("pair")
+                or item.get("name")
+                or item.get("code")
+                or ""
+            )
+            item_copy = dict(item)
+            item_copy["symbol"] = str(sym)
+            out.append(item_copy)
+    return out
+
 app = FastAPI(title="ZarinTrader API", version="1.0.0")
 app.add_middleware(
     CORSMiddleware,
@@ -129,7 +198,8 @@ def stop():
 
 @app.get("/market/symbols")
 async def symbols():
-    return await arz("GET", "market/symbols/")
+    raw = await arz("GET", "market/symbols/")
+    return map_symbols(raw)
 
 @app.get("/market/symbol/{symbol}")
 async def symbol(symbol: str):
@@ -145,7 +215,8 @@ async def trades(symbol: str):
 
 @app.get("/account/balances", dependencies=[Depends(verify_key)])
 async def balances():
-    return await arz("GET", "wallet/balance/")
+    raw = await arz("GET", "wallet/balance/")
+    return map_balances(raw)
 
 @app.get("/account/orders", dependencies=[Depends(verify_key)])
 async def orders():
