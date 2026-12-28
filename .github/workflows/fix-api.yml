@@ -1,0 +1,51 @@
+name: Fix V2 Import
+
+on:
+  push:
+    paths:
+      - .github/workflows/fix-api.yml
+  workflow_dispatch:
+
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Patch pretty-app.yml and clean old workflows
+        run: |
+          set -e
+          python3 - <<'PY'
+          p = '.github/workflows/pretty-app.yml'
+          s = open(p).read()
+          if 'import kotlinx.serialization.json.JsonObject' not in s:
+              old = "import com.zarintrader.app.data.model.*\n          import retrofit2.http.*"
+              new = "import com.zarintrader.app.data.model.*\n          import kotlinx.serialization.json.JsonObject\n          import retrofit2.http.*"
+              if old not in s:
+                  raise SystemExit("Pattern not found!")
+              s = s.replace(old, new)
+              open(p, 'w').write(s)
+          PY
+
+          rm -f .github/workflows/build.yml \
+                .github/workflows/release.yml \
+                .github/workflows/live-server.yml \
+                .github/workflows/setup-backend.yml \
+                .github/workflows/init-backend.yml \
+                .github/workflows/update-balances.yml \
+                .github/workflows/trading-ready.yml
+
+          git config user.name "bot"
+          git config user.email "bot@github.com"
+          git add -A
+          git commit -m "Fix JsonObject import in pretty-app.yml" || true
+          git push
+
+      - name: Trigger Pretty App v2
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh workflow run pretty-app.yml || true
